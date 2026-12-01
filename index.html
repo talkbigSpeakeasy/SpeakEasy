@@ -21,6 +21,14 @@ button:disabled{opacity:.5}
 #qr svg{display:block;max-width:100%;height:auto}
 .link{word-break:break-all;font-size:14px;color:var(--mut);text-align:center}
 #st{color:var(--mut);font-size:14px;margin-top:8px;min-height:20px}
+.tabs{display:flex;gap:6px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:4px;margin-bottom:14px}
+.tabs button{margin:0;padding:10px;background:none;color:var(--mut);border-radius:9px}
+.tabs button.on{background:var(--fg);color:var(--bg)}
+#badge{background:#ff3d8b;color:#fff;border-radius:10px;padding:1px 7px;font-size:12px;margin-left:4px}
+.qrow{display:flex;align-items:center;gap:10px;margin:8px 0}
+.qrow .info{flex:1;text-align:left;word-break:break-word}
+.qrow small{display:block;color:var(--mut)}
+.qrow button{width:auto;margin:0;padding:10px 14px}
 [hidden]{display:none!important}
 </style></head>
 <body><main>
@@ -33,6 +41,8 @@ button:disabled{opacity:.5}
 </div>
 
 <div id="live" hidden>
+<div class="tabs"><button id="tB" class="on">Broadcast</button><button id="tQ">Questions <span id="badge" hidden>0</span></button></div>
+<div id="vB">
   <div class="card">
     <div class="sub" style="margin:0;text-align:center">Room code</div>
     <div class="code" id="code"></div>
@@ -49,6 +59,20 @@ button:disabled{opacity:.5}
     <button id="share" class="alt">Share link</button>
   </div>
   <button id="stop" class="stop">Stop broadcasting</button>
+</div>
+<div id="vQ" hidden>
+  <div class="card" id="nowCard" hidden>
+    <div class="sub" style="margin:0">Speaking now</div>
+    <div style="font-size:22px;font-weight:700" id="nowName"></div>
+    <div class="sub" style="margin:4px 0 0" id="nowSt"></div>
+    <button id="doneBtn">Done – back to me</button>
+  </div>
+  <div class="card"><div class="sub" style="margin:0 0 6px">Raised hands</div>
+    <div id="list"></div>
+    <p class="sub" id="empty" style="margin:0">No raised hands yet.</p>
+  </div>
+  <p class="sub" style="font-size:13px">Tip: use a headset while taking questions so the speaker’s voice doesn’t echo back.</p>
+</div>
 </div>
 <div id="st"></div>
 </main>
@@ -84,6 +108,7 @@ $('#start').onclick = async () => {
     room.on(L.RoomEvent.Disconnected, () => st('Disconnected.'));
     room.on(L.RoomEvent.Reconnecting, () => st('Connection hiccup, reconnecting…'));
     room.on(L.RoomEvent.Reconnected, () => st('You are live.'));
+    wireQA(L);
     $('#code').textContent = code;
     const url = listenUrl();
     $('#url').textContent = url;
@@ -142,6 +167,82 @@ $('#share').onclick = async () => {
     else { await navigator.clipboard.writeText(url); st('Link copied.'); }
   } catch (e) {}
 };
+/* ---------- questions (raise hand) ---------- */
+const enc = new TextEncoder(), dec = new TextDecoder();
+const hands = new Map(), names = new Map();
+let speaking = null, speakLive = false, anon = 0;
+const nameOf = id => names.get(id) || 'Listener';
+const ago = ts => { const s = Math.round((Date.now() - ts) / 1000); return s < 60 ? s + ' s ago' : Math.floor(s / 60) + ' min ago'; };
+function ctl(id, t) {
+  room.localParticipant.publishData(enc.encode(JSON.stringify({ t })), { reliable: true, topic: 'ctl', destinationIdentities: [id] }).catch(() => {});
+}
+function grant(id) {
+  if (speaking && speaking !== id) ctl(speaking, 'revoke');
+  hands.delete(id); speaking = id; speakLive = false;
+  ctl(id, 'grant'); renderQ();
+}
+function finish() {
+  if (speaking) ctl(speaking, 'revoke');
+  speaking = null; speakLive = false; renderQ();
+}
+function renderQ() {
+  const n = hands.size;
+  $('#badge').textContent = n; $('#badge').hidden = n === 0;
+  $('#nowCard').hidden = !speaking;
+  if (speaking) {
+    $('#nowName').textContent = nameOf(speaking);
+    $('#nowSt').textContent = speakLive ? '🎤 Speaking. Everyone can hear.' : 'Waiting for them to tap “speak”…';
+  }
+  const list = $('#list'); list.innerHTML = '';
+  [...hands.entries()].sort((a, b) => a[1] - b[1]).forEach(([id, ts]) => {
+    const row = document.createElement('div'); row.className = 'qrow';
+    const info = document.createElement('div'); info.className = 'info';
+    const nm = document.createElement('b'); nm.textContent = nameOf(id);
+    const sm = document.createElement('small'); sm.textContent = ago(ts);
+    info.append(nm, sm);
+    const bt = document.createElement('button'); bt.textContent = 'Let speak'; bt.onclick = () => grant(id);
+    row.append(info, bt); list.appendChild(row);
+  });
+  $('#empty').hidden = n > 0;
+}
+function wireQA(L) {
+  room.on(L.RoomEvent.DataReceived, (payload, p, kind, topic) => {
+    if (topic !== 'hand' || !p) return;
+    let m; try { m = JSON.parse(dec.decode(payload)); } catch (e) { return; }
+    const id = p.identity;
+    if (m.t === 'raise') {
+      if (id === speaking || (!hands.has(id) && hands.size >= 50)) return;
+      const nm = String(m.name || '').trim().slice(0, 24);
+      if (nm) names.set(id, nm); else if (!names.has(id)) names.set(id, 'Listener ' + (++anon));
+      if (!hands.has(id)) { hands.set(id, Date.now()); if (navigator.vibrate) navigator.vibrate(120); }
+    } else if (m.t === 'lower') hands.delete(id);
+    else if (m.t === 'done' && id === speaking) { speaking = null; speakLive = false; }
+    renderQ();
+  });
+  room.on(L.RoomEvent.ParticipantDisconnected, p => {
+    hands.delete(p.identity);
+    if (p.identity === speaking) { speaking = null; speakLive = false; }
+    renderQ();
+  });
+  room.on(L.RoomEvent.TrackSubscribed, (track, pub, p) => {
+    if (track.kind !== 'audio') return;
+    const el = track.attach(); document.body.appendChild(el); // host hears the person speaking
+    if (p.identity === speaking) { speakLive = true; renderQ(); }
+  });
+  room.on(L.RoomEvent.TrackUnsubscribed, (track, pub, p) => {
+    track.detach().forEach(e => e.remove());
+    if (p.identity === speaking) { speakLive = false; renderQ(); }
+  });
+  setInterval(renderQ, 15000);
+}
+const showTab = q => {
+  $('#vB').hidden = q; $('#vQ').hidden = !q;
+  $('#tB').classList.toggle('on', !q); $('#tQ').classList.toggle('on', q);
+};
+$('#tB').onclick = () => showTab(false);
+$('#tQ').onclick = () => showTab(true);
+$('#doneBtn').onclick = finish;
+
 $('#stop').onclick = () => {
   clearInterval(meterT);
   if (room) room.disconnect();

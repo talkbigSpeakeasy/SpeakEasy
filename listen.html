@@ -17,6 +17,7 @@ input[type=text]{width:100%;padding:14px;border-radius:12px;border:2px solid var
 input[type=range]{width:100%;margin:10px 0 0}
 .code{font-size:34px;font-weight:800;letter-spacing:6px;margin:4px 0}
 #st{color:var(--mut);margin-top:10px;min-height:22px}
+#nm{text-transform:none;letter-spacing:0;font-size:16px}
 [hidden]{display:none!important}
 </style></head>
 <body><main>
@@ -41,6 +42,12 @@ input[type=range]{width:100%;margin:10px 0 0}
   <input type="range" id="vol" min="0" max="1" step="0.05" value="1">
   <button id="leave" class="alt">Stop listening</button>
 </div>
+<div class="card" id="qa" hidden>
+  <input type="text" id="nm" placeholder="Your name (optional)" maxlength="24" autocomplete="off">
+  <button id="hand" class="alt">✋ Raise hand</button>
+  <button id="talk" hidden>🎤 You’re up. Tap to speak</button>
+  <button id="fin" class="alt" hidden>Finish speaking</button>
+</div>
 <div id="st"></div>
 <div id="audio"></div>
 </main>
@@ -63,6 +70,52 @@ function attach(track) {
   $('#audio').appendChild(el);
   st('Listening. Keep this screen on.');
 }
+const enc = new TextEncoder(), dec = new TextDecoder();
+let raised = false, granted = false;
+const hostP = () => [...room.remoteParticipants.values()].find(p => p.name === 'speaker');
+function sendHost(obj) {
+  const h = hostP();
+  if (!h) { st('The speaker isn’t connected right now.'); return false; }
+  room.localParticipant.publishData(enc.encode(JSON.stringify(obj)), { reliable: true, topic: 'hand', destinationIdentities: [h.identity] }).catch(() => {});
+  return true;
+}
+function resetQA() {
+  raised = false; granted = false;
+  $('#hand').hidden = false; $('#hand').textContent = '✋ Raise hand';
+  $('#talk').hidden = true; $('#fin').hidden = true;
+}
+function endTurn(byHost) {
+  room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+  resetQA();
+  st(byHost ? 'Your turn has ended. Thanks!' : 'Done.');
+}
+function onData(payload, p, kind, topic) {
+  if (topic !== 'ctl' || !p || p.name !== 'speaker') return;
+  let m; try { m = JSON.parse(dec.decode(payload)); } catch (e) { return; }
+  if (m.t === 'grant') {
+    granted = true; raised = false;
+    $('#hand').hidden = true; $('#talk').hidden = false;
+    if (navigator.vibrate) navigator.vibrate(200);
+    st('The speaker is giving you the floor.');
+  } else if (m.t === 'revoke' && (granted || !$('#fin').hidden)) endTurn(true);
+}
+$('#hand').onclick = () => {
+  const next = !raised;
+  if (sendHost({ t: next ? 'raise' : 'lower', name: $('#nm').value.trim().slice(0, 24) })) {
+    raised = next;
+    $('#hand').textContent = raised ? '✋ Hand raised. Tap to lower' : '✋ Raise hand';
+    st(raised ? 'The speaker can see your raised hand.' : 'Hand lowered.');
+  }
+};
+$('#talk').onclick = async () => {
+  try {
+    await room.localParticipant.setMicrophoneEnabled(true, { echoCancellation: true, noiseSuppression: true, autoGainControl: true });
+    $('#talk').hidden = true; $('#fin').hidden = false;
+    st('You are live to everyone. Speak now. Use headphones.');
+  } catch (e) { st('Could not use the microphone: ' + (e && e.message ? e.message : e)); }
+};
+$('#fin').onclick = () => { sendHost({ t: 'done' }); endTurn(false); };
+
 function wire(r) {
   const L = LivekitClient;
   r.on(L.RoomEvent.TrackSubscribed, attach);
@@ -77,6 +130,7 @@ function wire(r) {
   r.on(L.RoomEvent.Reconnecting, () => st('Connection hiccup, reconnecting…'));
   r.on(L.RoomEvent.Reconnected, () => st('Listening. Keep this screen on.'));
   r.on(L.RoomEvent.Disconnected, () => st('Disconnected.'));
+  r.on(L.RoomEvent.DataReceived, onData);
   r.on(L.RoomEvent.AudioPlaybackStatusChanged, () => {
     if (!r.canPlaybackAudio) st('Tap the screen to enable sound.');
   });
@@ -93,7 +147,7 @@ $('#go').onclick = async () => {
     SD.keepAwake();
     // Pick up any speaker audio that was already published before we joined.
     room.remoteParticipants.forEach(p => p.audioTrackPublications.forEach(pub => { if (pub.track) attach(pub.track); }));
-    $('#pre').hidden = true; $('#live').hidden = false;
+    $('#pre').hidden = true; $('#live').hidden = false; $('#qa').hidden = false;
     if (!document.querySelector('#audio audio')) {
       st(room.remoteParticipants.size ? 'Connecting audio…' : 'Connected. Waiting for the speaker to start…');
     }
