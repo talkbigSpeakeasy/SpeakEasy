@@ -17,6 +17,7 @@ input[type=text]{width:100%;padding:14px;border-radius:12px;border:2px solid var
 input[type=range]{width:100%;margin:10px 0 0}
 .code{font-size:34px;font-weight:800;letter-spacing:6px;margin:4px 0}
 #st{color:var(--mut);margin-top:10px;min-height:22px}
+button.sel{background:var(--acc);color:#fff;border-color:var(--acc)}
 #nm{text-transform:none;letter-spacing:0;font-size:16px}
 [hidden]{display:none!important}
 </style></head>
@@ -47,6 +48,12 @@ input[type=range]{width:100%;margin:10px 0 0}
   <button id="hand" class="alt">✋ Raise hand</button>
   <button id="talk" hidden>🎤 You’re up. Tap to speak</button>
   <button id="fin" class="alt" hidden>Finish speaking</button>
+</div>
+<div class="card" id="sv" hidden>
+  <div class="sub" style="margin:0">Survey</div>
+  <div id="svq" style="font-weight:700;font-size:18px;margin:4px 0 8px"></div>
+  <div id="svo"></div>
+  <div class="sub" id="svs" style="margin:8px 0 0"></div>
 </div>
 <div id="st"></div>
 <div id="audio"></div>
@@ -89,7 +96,37 @@ function endTurn(byHost) {
   resetQA();
   st(byHost ? 'Your turn has ended. Thanks!' : 'Done.');
 }
+let cur = null, mySel = null, svClosed = false;
+function renderSv() {
+  if (!cur) { $('#sv').hidden = true; return; }
+  $('#sv').hidden = false; $('#svq').textContent = cur.q;
+  const box = $('#svo'); box.innerHTML = '';
+  cur.opts.forEach((t, i) => {
+    const b = document.createElement('button');
+    b.className = 'alt' + (mySel === i ? ' sel' : ''); b.textContent = t; b.disabled = svClosed;
+    b.onclick = () => castVote(i); box.appendChild(b);
+  });
+  $('#svs').textContent = svClosed ? 'Voting is closed. Thanks!' : (mySel === null ? 'Tap an answer.' : 'Answer sent. Tap another to change it.');
+}
+function castVote(i) {
+  const h = hostP(); if (!h || !cur || svClosed) return;
+  room.localParticipant.publishData(enc.encode(JSON.stringify({ id: cur.id, i })), { reliable: true, topic: 'vote', destinationIdentities: [h.identity] }).catch(() => {});
+  mySel = i; renderSv();
+}
+function onSurvey(payload, p) {
+  if (!p || p.name !== 'speaker') return;
+  let m; try { m = JSON.parse(dec.decode(payload)); } catch (e) { return; }
+  if (!m) return;
+  if (m.t === 'open' && typeof m.id === 'string' && typeof m.q === 'string' && Array.isArray(m.opts) && m.opts.length >= 2 && m.opts.length <= 6) {
+    if (cur && cur.id === m.id) return;
+    cur = { id: m.id, q: m.q.slice(0, 140), opts: m.opts.map(o => String(o).slice(0, 40)) };
+    mySel = null; svClosed = false; renderSv();
+    if (navigator.vibrate) navigator.vibrate(150);
+    $('#sv').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } else if (m.t === 'close' && cur && cur.id === m.id) { svClosed = true; renderSv(); }
+}
 function onData(payload, p, kind, topic) {
+  if (topic === 'survey') { onSurvey(payload, p); return; }
   if (topic !== 'ctl' || !p || p.name !== 'speaker') return;
   let m; try { m = JSON.parse(dec.decode(payload)); } catch (e) { return; }
   if (m.t === 'grant') {

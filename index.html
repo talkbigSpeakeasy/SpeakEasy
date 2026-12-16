@@ -24,11 +24,18 @@ button:disabled{opacity:.5}
 .tabs{display:flex;gap:6px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:4px;margin-bottom:14px}
 .tabs button{margin:0;padding:10px;background:none;color:var(--mut);border-radius:9px}
 .tabs button.on{background:var(--fg);color:var(--bg)}
-#badge{background:#ff3d8b;color:#fff;border-radius:10px;padding:1px 7px;font-size:12px;margin-left:4px}
+#badge,#badge2{background:#ff3d8b;color:#fff;border-radius:10px;padding:1px 7px;font-size:12px;margin-left:4px}
 .qrow{display:flex;align-items:center;gap:10px;margin:8px 0}
 .qrow .info{flex:1;text-align:left;word-break:break-word}
 .qrow small{display:block;color:var(--mut)}
 .qrow button{width:auto;margin:0;padding:10px 14px}
+.fld{width:100%;padding:12px;border-radius:12px;border:2px solid var(--bd);background:var(--card);color:var(--fg);font:inherit;margin:6px 0}
+.chart{display:flex;align-items:flex-end;gap:8px;height:200px;margin:14px 0 4px}
+.bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%}
+.bar .n{font-weight:700;font-size:14px;margin-bottom:2px;text-align:center}
+.bar .fill{width:100%;border-radius:8px 8px 0 0;min-height:2px;transition:height .3s}
+.labels{display:flex;gap:8px;margin-bottom:8px}
+.labels div{flex:1;text-align:center;font-size:12px;color:var(--mut);word-break:break-word}
 [hidden]{display:none!important}
 </style></head>
 <body><main>
@@ -41,7 +48,7 @@ button:disabled{opacity:.5}
 </div>
 
 <div id="live" hidden>
-<div class="tabs"><button id="tB" class="on">Broadcast</button><button id="tQ">Questions <span id="badge" hidden>0</span></button></div>
+<div class="tabs"><button id="tB" class="on">Broadcast</button><button id="tQ">Questions <span id="badge" hidden>0</span></button><button id="tS">Survey <span id="badge2" hidden>0</span></button></div>
 <div id="vB">
   <div class="card">
     <div class="sub" style="margin:0;text-align:center">Room code</div>
@@ -72,6 +79,24 @@ button:disabled{opacity:.5}
     <p class="sub" id="empty" style="margin:0">No raised hands yet.</p>
   </div>
   <p class="sub" style="font-size:13px">Tip: use a headset while taking questions so the speaker’s voice doesn’t echo back.</p>
+</div>
+<div id="vS" hidden>
+  <div class="card" id="sForm">
+    <div class="sub" style="margin:0">Question</div>
+    <input type="text" id="sq" class="fld" maxlength="140" placeholder="e.g. Was the pace OK?" autocomplete="off">
+    <div class="sub" style="margin:8px 0 0">Answers (2 to 6)</div>
+    <div id="sOpts"></div>
+    <button id="addOpt" class="alt">+ Add answer</button>
+    <button id="sStart">Start survey</button>
+  </div>
+  <div class="card" id="sRes" hidden>
+    <div id="sQ" style="font-weight:700;font-size:18px"></div>
+    <div class="sub" id="sMeta" style="margin:2px 0 0"></div>
+    <div class="chart" id="chart"></div>
+    <div class="labels" id="labels"></div>
+    <button id="sClose" class="alt">Close voting</button>
+    <button id="sNew" class="alt">New survey</button>
+  </div>
 </div>
 </div>
 <div id="st"></div>
@@ -207,6 +232,7 @@ function renderQ() {
 }
 function wireQA(L) {
   room.on(L.RoomEvent.DataReceived, (payload, p, kind, topic) => {
+    if (topic === 'vote') { onVote(payload, p); return; }
     if (topic !== 'hand' || !p) return;
     let m; try { m = JSON.parse(dec.decode(payload)); } catch (e) { return; }
     const id = p.identity;
@@ -233,15 +259,83 @@ function wireQA(L) {
     track.detach().forEach(e => e.remove());
     if (p.identity === speaking) { speakLive = false; renderQ(); }
   });
-  setInterval(renderQ, 15000);
+  room.on(L.RoomEvent.ParticipantConnected, p => {
+    // Late joiners get the open survey too.
+    if (survey && survey.open) setTimeout(() => sendSurvey({ t: 'open', id: survey.id, q: survey.q, opts: survey.opts }, p.identity), 1500);
+    renderS();
+  });
+  setInterval(() => { renderQ(); renderS(); }, 15000);
 }
-const showTab = q => {
-  $('#vB').hidden = q; $('#vQ').hidden = !q;
-  $('#tB').classList.toggle('on', !q); $('#tQ').classList.toggle('on', q);
+const showTab = name => {
+  [['B', '#vB', '#tB'], ['Q', '#vQ', '#tQ'], ['S', '#vS', '#tS']].forEach(([k, v, t]) => {
+    $(v).hidden = k !== name; $(t).classList.toggle('on', k === name);
+  });
 };
-$('#tB').onclick = () => showTab(false);
-$('#tQ').onclick = () => showTab(true);
+$('#tB').onclick = () => showTab('B');
+$('#tQ').onclick = () => showTab('Q');
+$('#tS').onclick = () => showTab('S');
 $('#doneBtn').onclick = finish;
+
+/* ---------- survey ---------- */
+const COL = ['#ff3d8b', '#22d3ee', '#fbbf24', '#6d4aff', '#2ecc71', '#ff8a3d'];
+let survey = null; const votes = new Map();
+function addOpt() {
+  const box = $('#sOpts'); if (box.children.length >= 6) return;
+  const i = document.createElement('input');
+  i.type = 'text'; i.className = 'fld'; i.maxLength = 40; i.autocomplete = 'off';
+  i.placeholder = 'Answer ' + (box.children.length + 1);
+  box.appendChild(i);
+  $('#addOpt').hidden = box.children.length >= 6;
+}
+for (let k = 0; k < 4; k++) addOpt();
+function sendSurvey(msg, to) {
+  const o = { reliable: true, topic: 'survey' };
+  if (to) o.destinationIdentities = [to];
+  room.localParticipant.publishData(enc.encode(JSON.stringify(msg)), o).catch(() => {});
+}
+function onVote(payload, p) {
+  if (!survey || !survey.open || !p) return;
+  let m; try { m = JSON.parse(dec.decode(payload)); } catch (e) { return; }
+  if (!m || m.id !== survey.id || !Number.isInteger(m.i) || m.i < 0 || m.i >= survey.opts.length) return;
+  votes.set(p.identity, m.i); renderS();
+}
+function renderS() {
+  const live = !!survey;
+  $('#sForm').hidden = live; $('#sRes').hidden = !live;
+  const open = live && survey.open;
+  if (!live) { $('#badge2').hidden = true; return; }
+  const counts = survey.opts.map(() => 0);
+  votes.forEach(i => { counts[i]++; });
+  const total = votes.size, max = Math.max(1, ...counts);
+  $('#badge2').textContent = total; $('#badge2').hidden = !open || total === 0;
+  $('#sQ').textContent = survey.q;
+  $('#sMeta').textContent = total + ' of ' + room.remoteParticipants.size + ' answered · ' + (open ? 'voting open' : 'voting closed');
+  $('#sClose').hidden = !open;
+  const ch = $('#chart'), lb = $('#labels'); ch.innerHTML = ''; lb.innerHTML = '';
+  survey.opts.forEach((t, k) => {
+    const bar = document.createElement('div'); bar.className = 'bar';
+    const n = document.createElement('div'); n.className = 'n';
+    n.textContent = counts[k] + (total ? ' (' + Math.round(counts[k] / total * 100) + '%)' : '');
+    const f = document.createElement('div'); f.className = 'fill';
+    f.style.background = COL[k]; f.style.height = Math.max(2, Math.round(counts[k] / max * 150)) + 'px';
+    bar.append(n, f); ch.appendChild(bar);
+    const l = document.createElement('div'); l.textContent = t; lb.appendChild(l);
+  });
+}
+$('#addOpt').onclick = addOpt;
+$('#sStart').onclick = () => {
+  const q = $('#sq').value.trim();
+  const opts = [...$('#sOpts').children].map(i => i.value.trim()).filter(Boolean);
+  if (!q || opts.length < 2) { st('Add a question and at least two answers.'); return; }
+  survey = { id: Date.now().toString(36), q, opts, open: true }; votes.clear();
+  sendSurvey({ t: 'open', id: survey.id, q, opts });
+  st('Survey sent to everyone.'); renderS();
+};
+$('#sClose').onclick = () => { survey.open = false; sendSurvey({ t: 'close', id: survey.id }); renderS(); };
+$('#sNew').onclick = () => {
+  if (survey && survey.open) sendSurvey({ t: 'close', id: survey.id });
+  survey = null; votes.clear(); renderS();
+};
 
 $('#stop').onclick = () => {
   clearInterval(meterT);
